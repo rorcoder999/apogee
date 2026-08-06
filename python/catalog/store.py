@@ -340,7 +340,8 @@ def all_satellites(conn: sqlite3.Connection | None = None,
                    include_decayed: bool = False) -> list[sqlite3.Row]:
     c = conn or connect()
     sql = """SELECT s.*, sc.decay_date, sc.rcs_m2, sc.object_type,
-                    sc.country, sc.launch_date
+                    sc.country, sc.launch_date, sc.orbit_class,
+                    sc.apogee_km, sc.perigee_km
              FROM satellites s LEFT JOIN satcat sc USING (norad_id)"""
     if not include_decayed:
         sql += " WHERE sc.decay_date IS NULL OR sc.decay_date = ''"
