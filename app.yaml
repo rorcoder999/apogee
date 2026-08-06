@@ -1,0 +1,10 @@
+# Arduino App Lab application manifest.
+#
+# NOTE: `ports` is only applied when the container is FRESHLY CREATED. A plain
+# re-run of an existing container will not pick up a change here -- delete and
+# recreate the app in App Lab if you change the port.
+name: APOGEE
+icon: "satellite_alt"
+ports:
+  - 8090
+bricks: []

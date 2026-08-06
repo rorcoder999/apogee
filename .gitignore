@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime state: catalogue DB, HTTP cache, ephemeris kernels.
+# Never commit these -- they are large and regenerate themselves.
+data/
+*.db
+*.db-wal
+*.db-shm
+*.bsp

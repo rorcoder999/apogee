@@ -1,0 +1,14 @@
+# APOGEE -- Linux (MPU) side dependencies.
+#
+# Pinned to lower bounds that are known good on the UNO Q's aarch64 Debian
+# image. numpy and sgp4 both ship aarch64 wheels; skyfield is pure Python but
+# pulls jplephem + sgp4.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27
+numpy>=1.26
+sgp4>=2.23
+skyfield>=1.48
+
+# Dev / test only -- harmless to install on the board.
+pytest>=8.0
