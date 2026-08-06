@@ -789,6 +789,51 @@ dom.btnRed.addEventListener('click', () => {
   localStorage.setItem('apogee.red', state.redMode ? '1' : '0');
 });
 
+/*
+ * Export the sky dome as a PNG.
+ *
+ * The caption is part of the image on purpose. A sky plot with no timestamp,
+ * no site and no idea how old the elements were is an attractive picture that
+ * cannot be checked against anything later.
+ */
+el('btnPng').addEventListener('click', () => {
+  const src = dom.sky;
+  const pad = 16, header = 58;
+  const out = document.createElement('canvas');
+  out.width = src.width + pad * 2;
+  out.height = src.height + header + pad;
+  const ctx = out.getContext('2d');
+  const P = state.redMode ? RED_PALETTE : PALETTE;
+
+  ctx.fillStyle = P.void;
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(src, pad, header);
+
+  const o = state.observer;
+  ctx.fillStyle = P.text;
+  ctx.font = '600 15px ui-monospace, monospace';
+  ctx.fillText('APOGEE — sky dome', pad, 24);
+  ctx.fillStyle = P.muted;
+  ctx.font = '11px ui-monospace, monospace';
+  ctx.fillText(
+    `${new Date(nowMs()).toISOString().replace('T', ' ').slice(0, 19)} UTC   `
+    + `${o.lat_deg.toFixed(4)}°, ${o.lon_deg.toFixed(4)}°, ${o.alt_m} m   `
+    + `${state.frame ? state.frame.visible : 0} objects above horizon`, pad, 42);
+  ctx.fillText('Positions from SGP4; accuracy degrades with TLE age.',
+    pad, out.height - 4);
+
+  out.toBlob((blob) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `apogee-sky-${new Date(nowMs()).toISOString().slice(0, 19)
+      .replace(/[:T]/g, '')}.png`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast('Sky view saved');
+  }, 'image/png');
+});
+
 dom.btnRotate.addEventListener('click', () => {
   globe.autoRotate = !globe.autoRotate;
   dom.btnRotate.setAttribute('aria-pressed', String(globe.autoRotate));

@@ -120,23 +120,26 @@ def arrow_frame(azimuth_deg: float) -> list[list[int]]:
     so it reads correctly at 13x8 where anything more detailed turns to mush.
     """
     grid = blank()
-    cx, cy = (WIDTH - 1) / 2.0, (HEIGHT - 1) / 2.0
+    # Integer centre. With 8 rows the true midpoint is 3.5, and half-pixel
+    # centres make the shaft straddle two rows and the two barbs land at
+    # different distances -- Python's round() uses banker's rounding, so 3.5
+    # and 4.5 go opposite ways. Snapping to a pixel keeps the arrow symmetric.
+    cx, cy = (WIDTH - 1) // 2, (HEIGHT - 1) // 2
     theta = math.radians(azimuth_deg % 360.0)
     # Screen coordinates: +x east, -y north (row 0 is the top).
     dx, dy = math.sin(theta), -math.cos(theta)
 
-    # The panel is wider than it is tall; scale the shaft so the arrow reaches
-    # the edge in every direction instead of being clipped east/west or
-    # stopping short north/south.
-    reach = min(cx / max(abs(dx), 1e-6), cy / max(abs(dy), 1e-6))
-    length = min(reach, math.hypot(cx, cy))
+    # The panel is wider than it is tall, so scale the shaft to whichever edge
+    # this bearing actually runs into. A single radius would clip the arrow
+    # east/west and leave it stubby north/south.
+    extent_x = (WIDTH - 1 - cx) if dx >= 0 else cx
+    extent_y = (HEIGHT - 1 - cy) if dy >= 0 else cy
+    length = min(extent_x / max(abs(dx), 1e-6), extent_y / max(abs(dy), 1e-6))
 
-    steps = max(2, int(length * 2))
+    steps = max(2, int(length * 3))
     for i in range(steps + 1):
         t = length * i / steps
-        x, y = int(round(cx + dx * t)), int(round(cy + dy * t))
-        if 0 <= x < WIDTH and 0 <= y < HEIGHT:
-            grid[y][x] = 1
+        _plot(grid, cx + dx * t, cy + dy * t)
 
     # Chevron head: two barbs swept back from the tip.
     tip_x, tip_y = cx + dx * length, cy + dy * length
@@ -144,10 +147,20 @@ def arrow_frame(azimuth_deg: float) -> list[list[int]]:
         bx = dx * math.cos(barb) - dy * math.sin(barb)
         by = dx * math.sin(barb) + dy * math.cos(barb)
         for t in (1.0, 2.0):
-            x, y = int(round(tip_x + bx * t)), int(round(tip_y + by * t))
-            if 0 <= x < WIDTH and 0 <= y < HEIGHT:
-                grid[y][x] = 1
+            _plot(grid, tip_x + bx * t, tip_y + by * t)
     return grid
+
+
+def _plot(grid: list[list[int]], x: float, y: float) -> None:
+    """
+    Light one pixel, rounding half-values consistently.
+
+    `round()` is banker's rounding and sends .5 towards the nearest even
+    integer, which breaks the symmetry of anything drawn about a centre line.
+    """
+    ix, iy = math.floor(x + 0.5), math.floor(y + 0.5)
+    if 0 <= ix < WIDTH and 0 <= iy < HEIGHT:
+        grid[iy][ix] = 1
 
 
 def countdown_frame(fraction_remaining: float) -> list[list[int]]:

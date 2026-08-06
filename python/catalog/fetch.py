@@ -113,7 +113,13 @@ def _read_cache(key: str) -> tuple[str | None, dict[str, Any]]:
     except (OSError, ValueError):
         meta = {}
     try:
-        return body_path.read_text(encoding="utf-8", errors="replace"), meta
+        # newline="" disables universal-newline translation. CelesTrak serves
+        # TLE files with '\r\r\n' terminators, and letting Python rewrite line
+        # endings on the way in or out means the cached copy is not the bytes
+        # upstream sent.
+        with open(body_path, "r", encoding="utf-8", errors="replace",
+                  newline="") as fh:
+            return fh.read(), meta
     except OSError:
         return None, meta
 
@@ -129,7 +135,8 @@ def _write_cache(key: str, text: str, headers: httpx.Headers | None = None) -> d
     # Write via a temp file so a crash mid-write cannot leave a truncated
     # catalogue that then validates as "fresh".
     tmp = body_path.with_suffix(body_path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
     tmp.replace(body_path)
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta
@@ -248,6 +255,14 @@ def fetch_text(url: str, cache_key: str, max_age_hours: float,
         log.error("serving STALE cache for %s (age %.1f h) after %s",
                   cache_key, age or -1, last_error)
         return CachedResponse(cached_text, True, _meta_time(meta))
+
+    # Preserve the rate-limit type. Collapsing it into a plain FetchError here
+    # would let fetch_all_groups treat it as an ordinary per-group failure and
+    # carry on to the next group -- hammering a host that has just told us to
+    # stop. That only bites on a first run, when there is no cache to fall
+    # back on, which is exactly when the group list is longest.
+    if isinstance(last_error, RateLimited):
+        raise RateLimited(f"could not fetch {cache_key}: {last_error}") from last_error
     raise FetchError(f"could not fetch {cache_key}: {last_error}")
 
 

@@ -1,0 +1,297 @@
+# APOGEE — build notes
+
+A self-hosted satellite tracking station. Runs headless on the Arduino UNO Q,
+serves a mission-control web GUI to any browser on the LAN, tracks the full
+public catalogue, and drives the board's LED matrix as a physical pass
+indicator.
+
+**Target:** `http://apogee.local:8090`
+
+---
+
+## What this actually holds
+
+| | |
+|---|---|
+| Objects in catalogue | **13,130** (active payloads + rocket bodies, no debris) |
+| SATCAT metadata rows | 70,217 (of which 35,437 are decayed and excluded) |
+| SatNOGS transmitters | 5,002 |
+| TLE bundle to browser | **744 KB gzipped**, 2.5 MB raw |
+| Passes cached (24 h) | ~157,000 |
+| Tests | 111, all against reference values |
+
+Debris is off by default (`APOGEE_INCLUDE_DEBRIS=1` turns it on, roughly
+tripling the object count). It is a lot of propagation for objects nobody
+watches.
+
+---
+
+## The architecture decision
+
+The board is the **catalogue authority and observatory**; the browser is the
+**propagator and renderer**.
+
+```
+UNO Q                                  Browser
+─────                                  ───────
+TLE fetch, validation, SQLite          satellite.js SGP4 in a Web Worker
+Pass prediction (expensive, cached)    13,130 objects at 10 Hz off-thread
+Authoritative UTC                      three.js globe + canvas 2D views
+LED matrix via Bridge RPC
+Serves bundle + static frontend
+        │                                      ▲
+        └──── TLE bundle once (744 KB) ────────┘
+              + pass tables + time sync
+```
+
+The laptop or phone running the browser has more CPU than the board, so it
+gets the propagation. The board keeps the jobs that genuinely need to be
+central: one catalogue, one clock, expensive pass searches computed once and
+shared, and the hardware. Multiple viewers therefore cost the board nothing,
+and the GUI stays at 60 fps regardless of what the board is doing.
+
+**Measured:** the browser propagates the whole catalogue and does every
+coordinate transform in **9.3 ms**, so 10 Hz is a 10% duty cycle. Streaming
+positions from the board instead would have been ~130 KB/s per viewer.
+
+---
+
+## Verification
+
+The astronomy core was verified before any of the GUI was written.
+
+**Against Skyfield** (which applies polar motion and ΔUT1; this code
+deliberately does not), ISS over 24 hours at 137 s steps:
+
+| Quantity | Max difference |
+|---|---|
+| Elevation | 0.0023° (8 arcsec) |
+| Azimuth | 0.0088° |
+| Range | 23 m |
+| Sub-satellite point | 0.00034° (~38 m) |
+
+**Against Heavens-Above**, ISS over Greenwich, comparing time of closest
+approach (which does not depend on the elevation threshold each tool uses):
+
+| Reference TCA | APOGEE | Δ |
+|---|---|---|
+| 7 Aug 10:06:45, 47° | 10:06:45, 47.4° | 0 s |
+| 7 Aug 11:43:27, 86° | 11:43:27, 86.3° | 0 s |
+| 8 Aug 10:55:39, 87° | 10:55:39, 87.4° | 0 s |
+| 8 Aug 12:32:28, 82° | 12:32:28, 81.5° | 0 s |
+| 9 Aug 11:44:40, 89° | 11:44:39, 89.2° | 1 s |
+
+Twelve of twelve matched to 0–1 s. APOGEE reports AOS/LOS at the geometric 0°
+horizon; Heavens-Above uses a 10° floor, which is why our AOS times are earlier
+and we list additional sub-10° passes.
+
+**Browser against server** — two independent implementations of the same
+mathematics, 626 objects compared simultaneously:
+
+| | Median | Max |
+|---|---|---|
+| Elevation | 0.005° | 0.107° |
+| Azimuth | 0.008° | 0.72° |
+| Range | 0.20 km | 1.03 km |
+| Illumination state | 626/626 agree | — |
+
+The residuals track the 0.17 s gap between the two samples exactly (a LEO
+satellite covers 1.3 km in that time).
+
+**Terminator** — the map's night polygon was checked against independently
+computed sun elevation on a 1,260-point global grid: **zero mismatches**,
+including the polar day and polar night regions.
+
+---
+
+## Accuracy honesty
+
+Every number the UI shows is meant to be checkable.
+
+- **TLE age** is shown per object as a badge (`good` / `fair` / `stale` /
+  `unreliable`) and as a column in the pass table. `/api/satellite/{id}`
+  returns an `accuracy` object with an estimated along-track error range,
+  derived from the rule that SGP4 is ~1 km at epoch and degrades 1–3 km/day.
+- **Magnitudes** are labelled `est` unless the object is in the small
+  intrinsic-magnitude table (ISS, CSS, HST, NOAA, …). Everything else is a
+  name-prefix guess or an RCS-derived estimate. Radar cross-section is not
+  optical area and can be an order of magnitude out; the code says so.
+- **"Observable" is not the same as "visible."** `illuminated` means only that
+  the satellite is sunlit while the observer's sky is dark. Most objects that
+  satisfy it are navigation satellites at magnitude 10–12 that no unaided eye
+  will ever see. The pass table therefore reads `naked eye` (≤ mag 6),
+  `optics` (dimmer), or `lit` (no magnitude estimate available).
+- **Clock offset** between the browser and the station is measured, not
+  assumed, and displayed in the header. A 3 s client clock error would put a
+  LEO satellite ~22 km off.
+
+### What is deliberately omitted, and what it costs
+
+| Omitted | Error | Why |
+|---|---|---|
+| Polar motion (PEF → ITRF) | < 0.5″, < 15 m on the ground | Needs an IERS table fetched from the network |
+| ΔUT1 (\|DUT1\| < 0.9 s) | ~415 m of longitude; **~0.05 s of pass timing** | Same, and irrelevant to pass times |
+| Atmospheric refraction | Lifts a horizon object ~0.57° | Real horizons have trees and buildings; correcting implies precision the situation lacks |
+| JPL ephemeris for the sun | Analytic sun is good to ~0.01° (~1 km of terminator) | A 17 MB kernel download is a network dependency a field tracker must not have |
+
+All of these are far below SGP4's own error, which is the number that actually
+matters and is the one surfaced in the UI.
+
+---
+
+## Upstream discipline
+
+CelesTrak serves this catalogue for free and asks clients not to poll. That is
+enforced structurally rather than by convention:
+
+- **8-hour hard floor.** `fetch_text()` will not touch the network inside it,
+  and `force=True` does not override it. The manual refresh endpoint is
+  subject to the same floor.
+- **2.5 s spacing between requests.** A full refresh walks ~30 groups. Firing
+  them back to back earned a `403` during development; the pacing is global,
+  so any code path that triggers a fetch is throttled.
+- **Rate-limit cooldown.** A `403`/`429` is never retried. The whole refresh
+  cycle stands down for 15 minutes, keeps whatever it already collected, and
+  the `RateLimited` type is preserved all the way up so the group loop stops
+  rather than walking on to the next group.
+- **Conditional GET where it works.** Measured: `gp.php` is generated per
+  request and returns **no ETag and no Last-Modified**, so the local TTL is the
+  only throttle available. `pub/satcat.csv` is a static file and does return
+  both, so a weekly refresh usually costs a 304 instead of 6.7 MB.
+- **Serve stale rather than nothing.** Every failure path falls back to the
+  cached copy. A stale tracker is useful; a blank one is not.
+
+---
+
+## Bugs worth remembering
+
+These were all found by testing, and all of them fail *silently* rather than
+loudly — which is why they are recorded here.
+
+1. **`satellite.js` 5.x has no `jdsatepochF`.** The Python `sgp4` module splits
+   the epoch across two fields; satellite.js keeps it in one. Reading the split
+   field gave `undefined`, `jd - x - undefined` is `NaN`, and every NaN
+   comparison is false — so the failure surfaced as *"nothing is above the
+   horizon and everything is sunlit"* rather than as an error. `JSON.stringify`
+   renders NaN as `null`, which made it look like detached buffers.
+
+2. **A mean-motion floor of 0.5 rev/day silently discarded real objects.**
+   Chandra (0.378), Cluster II (0.449) and MMS (0.284) are valid deep-space
+   TLEs with multi-day periods. The floor threw away exactly the eccentric
+   orbits the GUI gives their own regime colour. It is now 0.01, which still
+   catches an all-zeros field.
+
+3. **The horizon pre-filter used the equatorial radius.** True elevation is
+   measured from the *geodetic* zenith, which is tilted up to 0.19° from the
+   geocentric radius, and an observer away from the equator sits below 6378 km.
+   Both made the cheap test *stricter* than reality, so it dropped satellites
+   that were genuinely up. It now uses the observer's own geocentric radius
+   plus a 0.5° margin, folded in with the cosine addition formula so it is
+   still one dot product and no `arccos`.
+
+4. **Transferable buffers are recycled**, so a frame cached by a view during
+   `draw()` can be detached by the time a click handler reads it. Picking would
+   intermittently stop working. The views now read the live frame.
+
+5. **The bundle assumed circular orbits** when deriving a regime from mean
+   motion, collapsing every Molniya and GTO object into LEO or MEO.
+
+---
+
+## Operations
+
+```bash
+./deploy.sh install     # deps, systemd unit, apogee.local via Avahi
+./deploy.sh update      # pull, reinstall deps, restart
+./deploy.sh sketch      # compile and upload the MCU sketch
+./deploy.sh logs        # journalctl -f
+./deploy.sh status      # systemd status + /healthz
+```
+
+`/healthz` distinguishes *up* from *healthy*: it reports catalogue age and a
+`catalog_stale` flag, because a board serving a month-old catalogue is running
+but is not fine.
+
+### Environment
+
+| Variable | Default | Notes |
+|---|---|---|
+| `APOGEE_PORT` | 8090 | |
+| `APOGEE_DATA_DIR` | `~/.apogee` | DB + HTTP cache; outside the tree so a redeploy cannot wipe it |
+| `APOGEE_LAT` / `APOGEE_LON` / `APOGEE_ALT_M` | Greenwich | Default observer |
+| `APOGEE_REFRESH_HOURS` | 8 | |
+| `APOGEE_MIN_FETCH_HOURS` | 8 | The politeness floor. Do not lower this. |
+| `APOGEE_INCLUDE_DEBRIS` | off | ~28k objects instead of ~13k |
+| `APOGEE_PASS_HOURS` | 48 | Pass search window |
+| `APOGEE_DARK_SUN_EL` | −6 | Civil twilight; −12 for stricter darkness |
+| `APOGEE_MATRIX` | on | Set to 0 to run with no hardware |
+
+### Performance on this hardware
+
+Measured on a development laptop; expect roughly 5–8× on the board's
+Cortex-A53.
+
+| Operation | Time |
+|---|---|
+| Live look angles, whole catalogue | 68 ms |
+| Full 24 h pass sweep, 13,113 objects | 44 s → 55 s including storage |
+| Catalogue refresh (~30 groups, paced) | ~60 s + 75 s of deliberate spacing |
+| Bundle build + gzip | 14 s (cached in memory afterwards) |
+
+The pass sweep runs in the background in priority order — stations, visual,
+amateur, cubesat, science, weather, navigation first — so the schedule is
+useful within seconds of a cold start.
+
+---
+
+## Known limitations
+
+- **The RGB indicator path is unverified.** The 8×13 matrix path reuses the
+  contract already proven on this board by LED Matrix Studio. The four RGB
+  channels compile against either a Modulino Pixels node or the built-in RGB
+  LED, but neither has been exercised on hardware from here. The Python side
+  is fully tested against a stub that speaks the same contract.
+- **`GROUP=active` returns 403 for us.** Every other group works. A single
+  properly paced request to `active` was also refused, so this is not the
+  request rate — CelesTrak is declining that specific query from this client,
+  most likely because it is by far their largest and they gate it. The
+  categorised groups already cover 13,130 objects, and `active` is only the
+  catch-all for anything they have not filed under a named group, so the
+  practical loss is small. It is retried once per refresh cycle and skipped
+  cleanly when refused. **Do not "fix" this by retrying harder** — if it stays
+  refused, the thing to change is the `User-Agent` (which currently carries a
+  placeholder URL) or to fetch the remainder from Space-Track instead.
+- **Brightness on the matrix is 8-level temporal PWM** at 60 Hz, because
+  `ArduinoLEDMatrix` has no brightness API. The eye's response is roughly
+  logarithmic, so more levels would not read as smoother.
+- **Group names drift.** `noaa` and `swarm` are not valid CelesTrak groups
+  despite appearing in older documentation; both were removed after returning
+  `Invalid query`. A group that vanishes is logged and skipped, not fatal.
+- **Magnitude for most objects is a guess.** See the honesty section above.
+
+---
+
+## Layout
+
+```
+apogee/
+├── app.yaml                    App Lab manifest
+├── deploy.sh                   install / update / sketch / logs / status
+├── NOTES.md
+├── python/
+│   ├── main.py                 entry point (App Lab or standalone)
+│   ├── config.py               every tunable, env-overridable
+│   ├── server.py               FastAPI: bundle, passes, time sync, WS
+│   ├── jobs.py                 background pass computation
+│   ├── matrix.py               LED geometry + Bridge driver
+│   ├── catalog/                fetch, store, satcat, refresh
+│   ├── astro/                  propagate, passes, illumination, doppler
+│   └── static/                 index.html, app.js, worker.js, globe.js,
+│                               views2d.js, vendor/
+├── sketch/                     sketch.ino, sketch.yaml
+└── tests/                      111 tests
+```
+
+JS libraries and the coastline data are **vendored**. The board may have no
+outbound internet in a field, and a tracker that needs a CDN to draw the sky is
+a bad tracker.
