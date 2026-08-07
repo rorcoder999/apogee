@@ -244,6 +244,98 @@ useful within seconds of a cold start.
 
 ---
 
+## Running on the board (verified on hardware)
+
+Deployed to an Arduino UNO Q (Debian 13 aarch64, 4 cores, 1.7 GB RAM) as an
+**Arduino App Lab app**, not a systemd service. That choice is forced and
+correct: `arduino.app_utils` -- the Bridge to the MCU -- exists only inside the
+App Lab container, and the board has no passwordless sudo, so a host-side
+install cannot reach the hardware anyway. `deploy.sh` remains for a board
+dedicated to APOGEE with no App Lab.
+
+```bash
+# from the app directory on the board
+arduino-app-cli app import apogee-app.zip
+arduino-app-cli app start user:apogee
+arduino-app-cli app logs user:apogee
+```
+
+App Lab runs **one app at a time** and flashes the sketch belonging to whichever
+app is started, so switching apps reflashes the MCU. Starting APOGEE stops
+QCTL and vice versa; both survive the switch.
+
+### Measured on the UNO Q
+
+| Operation | Board | Laptop, for scale |
+|---|---|---|
+| Full catalogue fetch (30 groups, paced) + SATCAT + SatNOGS | ~4 min | ~2 min |
+| Full 48 h pass sweep, 16,232 objects | **~21 min** | 55 s |
+| Browser propagation of the served catalogue | 11.7 ms/frame | 9.3 ms |
+| Catalogue served | 16,232 objects, 70,217 SATCAT rows, 5,002 transmitters | |
+
+The board is roughly **20x slower** than the laptop on the pass sweep, not the
+5-8x originally guessed. It runs once per catalogue refresh in the background,
+in priority order, so the schedule is useful long before it finishes.
+
+The browser measured the board's clock **631 ms** away from the laptop's and
+corrected for it. That is 5 km of along-track error for a LEO satellite, and
+exactly why the offset is measured rather than assumed.
+
+### Three bugs that only appeared on real hardware
+
+1. **The catalogue did not survive a restart.** App Lab destroys and recreates
+   the container on every stop/start, so `$HOME` is ephemeral. The data
+   directory defaulted there, so each restart discarded the whole catalogue and
+   re-downloaded ~10 MB from CelesTrak -- precisely the hammering the fetch
+   layer exists to prevent, and it left the board useless offline. The app
+   directory is bind-mounted read-write from the host at `/app`, so the default
+   is now `/app/data` when that mount is present and writable.
+
+2. **A failed refresh claimed to be fresh.** CelesTrak rate-limited the board
+   partway through a cycle. The run recorded errors and scheduled a 30-minute
+   retry, but it stamped the success timestamp anyway -- so after a restart the
+   catalogue looked fresh, the backoff was forgotten, and a partial catalogue
+   (811 of 16,232 objects) would have sat there for the full eight hours.
+   There are now two stamps: `last_refresh_utc` advances only on a complete,
+   error-free cycle, and `last_refresh_attempt_utc` separately throttles
+   retries so a crash loop cannot become a request storm.
+
+3. **The firmware probe sent the wrong arity.** `get_status(String)` takes an
+   argument; probing it with none made the router answer "missing call
+   parameters", which is a `ValueError` -- indistinguishable from "no such
+   method". The panel stayed dark while the firmware was working perfectly.
+   Each contract now supplies its own probe arguments, and detection
+   distinguishes a definite "wrong firmware" (stop asking) from a timeout
+   (keep retrying, because the MCU is reset when the app starts and the first
+   probes routinely land before it is listening).
+
+### Talking to the MCU
+
+The driver detects which firmware is loaded rather than assuming:
+
+* **native** -- `sketch/sketch.ino` from this repo. `matrix_frame(104 bits)`,
+  `matrix_brightness`, `rgb_all`, String -> String.
+* **qctl** -- the control-panel firmware on this board. `mtx_frame(26 hex)`,
+  `mtx_bright(int)`, `rgb3`/`rgb4(r,g,b)`, typed positional args.
+
+Supporting both means APOGEE can drive whichever firmware happens to be
+flashed, instead of reflashing and breaking the other app.
+
+### Access point mode
+
+`nmcli` puts wlan0 into AP mode so the board is its own network in a field:
+
+```bash
+nmcli connection up apogee-ap                      # hotspot, 10.42.0.1
+nmcli connection up "<your home SSID>"             # back to a client
+```
+
+The hotspot has **no internet**, so the 8-hourly refresh cannot run while it is
+active. That is fine for a night out -- the catalogue is on disk and SGP4
+degrades by 1-3 km/day -- but rejoin a network with internet every few days.
+The AP profile has `autoconnect-priority 100`, so the board comes up as a
+hotspot after a power cycle.
+
 ## Known limitations
 
 - **The RGB indicator path is unverified.** The 8×13 matrix path reuses the

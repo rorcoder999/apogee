@@ -40,22 +40,115 @@ WIDTH = config.MATRIX_WIDTH    # 13
 HEIGHT = config.MATRIX_HEIGHT  # 8
 FRAME_LEN = WIDTH * HEIGHT     # 104
 
-# Pass-state colours for the four RGB LEDs. Hue carries the same meaning as
+# Pass-state colours for the RGB indicators. Hue carries the same meaning as
 # the GUI: warm for a satellite you can actually see, cool for one that is up
 # but eclipsed or the sky is too bright.
+#
+# Values are full-scale rather than dimmed, because the firmware actually on
+# this board drives its RGB pins digitally (`value != 0`), so any non-zero
+# component is simply "on". Using 0 or 255 means the indicator reads the same
+# whether the firmware does PWM or not.
 RGB_IDLE = (0, 0, 0)
-RGB_SOON = (40, 25, 0)          # pass within 10 minutes
-RGB_IMMINENT = (120, 60, 0)     # AOS within 60 seconds
-RGB_UP_ECLIPSED = (0, 40, 60)   # overhead but not observable
-RGB_UP_VISIBLE = (150, 130, 60) # overhead and naked-eye visible
+RGB_SOON = (255, 255, 0)          # amber: pass within 10 minutes
+RGB_IMMINENT = (255, 0, 0)        # red:   AOS within 60 seconds
+RGB_UP_ECLIPSED = (0, 0, 255)     # blue:  overhead but not observable
+RGB_UP_VISIBLE = (255, 255, 255)  # white: overhead and observable
+
+
+def bits_to_hex(bits: str) -> str:
+    """
+    Pack a 104-character bit string into 26 hex nibbles, MSB first.
+
+    The wire format the QCTL firmware expects: each hex digit carries four
+    matrix cells, so a whole 8x13 frame costs 26 bytes rather than 104.
+    """
+    return "".join("%X" % int(bits[i:i + 4], 2) for i in range(0, FRAME_LEN, 4))
+
+
+def hex_to_bits(hex26: str) -> str:
+    """Inverse of bits_to_hex, so the stub and the UI can mirror the panel."""
+    return "".join(bin(int(c, 16))[2:].zfill(4) for c in hex26)
+
+
+# ---------------------------------------------------------------------------
+# Firmware contracts
+#
+# Two different sketches can be on the MCU, and the driver works with either:
+#
+#   qctl    the control-panel firmware already flashed on this board. Typed
+#           positional RPC -- mtx_frame(hex26), mtx_bright(int),
+#           rgb3/rgb4(r,g,b) -- returning an integer status.
+#   native  sketch/sketch.ino from this repo, for a board dedicated to APOGEE.
+#           The String->String provide_safe style.
+#
+# Detecting rather than assuming matters. Reflashing the MCU would silently
+# break whatever else on the board depends on the firmware already there, and
+# if that firmware can draw what we need, using it is strictly better than
+# replacing it.
+# ---------------------------------------------------------------------------
+
+
+class QctlContract:
+    """The QCTL control-panel firmware."""
+
+    name = "qctl"
+
+    def probe(self, call):
+        return call("fw_info")
+
+    def frame(self, call, bits):
+        return call("mtx_frame", bits_to_hex(bits))
+
+    def brightness(self, call, level):
+        return call("mtx_bright", int(level))
+
+    def clear(self, call):
+        return call("mtx_clear")
+
+    def rgb(self, call, colour):
+        r, g, b = (int(c) for c in colour)
+        # Two addressable indicators on this firmware; drive both so the pass
+        # state is visible from either side of the board.
+        last = None
+        for fn in ("rgb3", "rgb4"):
+            last = call(fn, r, g, b)
+        return last
+
+
+class NativeContract:
+    """sketch/sketch.ino from this repository."""
+
+    name = "native"
+
+    def probe(self, call):
+        # The argument is not optional. This firmware's handlers are
+        # String->String, so calling with no argument makes the router reject
+        # it as "missing call parameters" -- which looks exactly like "wrong
+        # firmware" and silently disables the panel.
+        return call("get_status", "")
+
+    def frame(self, call, bits):
+        return call("matrix_frame", bits)
+
+    def brightness(self, call, level):
+        return call("matrix_brightness", str(int(level)))
+
+    def clear(self, call):
+        return call("matrix_clear", "")
+
+    def rgb(self, call, colour):
+        return call("rgb_all", "%d,%d,%d" % tuple(colour))
+
+
+CONTRACTS = (QctlContract(), NativeContract())
 
 
 class _StubBridge:
     """
     Off-board stand-in so the whole stack runs on a laptop.
 
-    It records the last frame so tests and the /api/hardware endpoint can
-    assert on what *would* have been drawn.
+    Answers both firmware contracts, and records the last frame so tests and
+    /api/hardware can assert on what would have been drawn.
     """
 
     def __init__(self) -> None:
@@ -64,8 +157,27 @@ class _StubBridge:
         self.rgb = [(0, 0, 0)] * 4
         self.calls = 0
 
-    def call(self, fn: str, arg: str = "") -> str:
+    def call(self, fn, *args, **kwargs):
         self.calls += 1
+        arg = args[0] if args else ""
+        if fn == "fw_info":
+            return "stub"
+        if fn == "mtx_frame":
+            if not isinstance(arg, str) or len(arg) != FRAME_LEN // 4:
+                return -1
+            self.frame = hex_to_bits(arg)
+            return 0
+        if fn == "mtx_bright":
+            self.brightness = max(0, min(255, int(arg or 0)))
+            return 0
+        if fn == "mtx_clear":
+            self.frame = "0" * FRAME_LEN
+            return 0
+        if fn in ("rgb3", "rgb4"):
+            if len(args) != 3:
+                return -1
+            self.rgb[2 if fn == "rgb3" else 3] = tuple(int(a) for a in args)
+            return 0
         if fn == "matrix_frame":
             if len(arg) != FRAME_LEN:
                 return "ERR:len"
@@ -74,24 +186,28 @@ class _StubBridge:
         if fn == "matrix_brightness":
             self.brightness = max(0, min(255, int(arg or 0)))
             return "OK"
+        if fn == "matrix_clear":
+            self.frame = "0" * FRAME_LEN
+            return "OK"
+        if fn == "rgb_all":
+            r, g, b = (int(v) for v in str(arg).split(","))
+            self.rgb = [(r, g, b)] * 4
+            return "OK"
         if fn == "rgb_set":
-            parts = arg.split(",")
+            parts = [int(v) for v in str(arg).split(",")]
             if len(parts) != 4:
                 return "ERR:args"
-            i, r, g, b = (int(p) for p in parts)
+            i, r, g, b = parts
             if 0 <= i < 4:
                 self.rgb[i] = (r, g, b)
             return "OK"
-        if fn == "rgb_all":
-            r, g, b = (int(p) for p in arg.split(","))
-            self.rgb = [(r, g, b)] * 4
-            return "OK"
         if fn == "get_status":
-            return f"STUB|{self.brightness}|0"
+            return "STUB|%d|0" % self.brightness
         return "ERR:unknown"
 
 
-def _make_bridge() -> tuple[Any, bool]:
+def _open_bridge():
+    """Real Bridge on the board, in-memory stub anywhere else."""
     try:
         from arduino.app_utils import Bridge
         return Bridge, True
@@ -209,7 +325,7 @@ class MatrixDriver:
     """
 
     def __init__(self) -> None:
-        self.bridge, self.hardware = _make_bridge()
+        self.bridge, self.hardware = _open_bridge()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -223,8 +339,61 @@ class MatrixDriver:
         self._last_state: tuple | None = None
         self._flash_until: float = 0.0
 
+        self._detect_settled = False
+        self._next_detect = 0.0
+        self.contract = self._detect_contract()
+
         if not self.hardware:
             log.info("no Bridge available -- LED output goes to an in-memory stub")
+        log.info("matrix firmware contract: %s",
+                 self.contract.name if self.contract else "none")
+
+    def _detect_contract(self):
+        """
+        Ask the MCU which firmware it is running.
+
+        Two failures look alike but mean opposite things, and telling them
+        apart is the whole point of this method:
+
+          * **method not available** -- the router reached the sketch and the
+            sketch does not know this call. That is a definite answer: this is
+            the wrong contract, so move on to the next one.
+          * **timeout** -- nothing answered at all. That says nothing about
+            which firmware is loaded; the MCU may simply not have finished
+            booting, which is normal for the first seconds after the container
+            starts. Giving up permanently here would leave the panel dark for
+            the rest of the session over a race we lost by half a second.
+
+        Returns None when detection is inconclusive, and the caller retries.
+        """
+        transport_silent = False
+
+        def _probe_call(fn, *args):
+            with self._lock:
+                return self.bridge.call(fn, *args)
+        self._probe_call = _probe_call
+        for contract in CONTRACTS:
+            try:
+                reply = contract.probe(self._probe_call)
+            except ValueError:
+                # The router knows the sketch but not this method: wrong
+                # contract, and a definite answer. Keep looking.
+                continue
+            except Exception as exc:  # noqa: BLE001
+                # Timeout or transport error -- inconclusive, not negative.
+                transport_silent = True
+                self.last_error = "%s: %s" % (type(exc).__name__, exc)
+                continue
+            if reply is not None and not str(reply).startswith("ERR:"):
+                return contract
+
+        if transport_silent:
+            log.info("MCU has not answered yet; will keep probing")
+        else:
+            log.warning("MCU is running firmware APOGEE does not recognise; "
+                        "LED output disabled")
+            self._detect_settled = True
+        return None
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -239,8 +408,7 @@ class MatrixDriver:
     def stop(self) -> None:
         self._stop.set()
         # Leave the panel dark rather than frozen on a stale arrow.
-        self._call("matrix_frame", "0" * FRAME_LEN)
-        self._call("rgb_all", "0,0,0")
+        self._blank()
 
     def arm(self, norad_id: int, observer_id: str = "default") -> None:
         with self._lock:
@@ -252,15 +420,32 @@ class MatrixDriver:
     def disarm(self) -> None:
         with self._lock:
             self.armed_norad = None
-        self._call("matrix_frame", "0" * FRAME_LEN)
-        self._call("rgb_all", "0,0,0")
+        self._blank()
         log.info("matrix disarmed")
 
+    def _blank(self) -> None:
+        """
+        Dark panel, dark indicators, whichever firmware is listening.
+
+        Routed through _send so the recorded state matches what the panel is
+        actually showing. Leaving the state unset would report the panel as
+        "unknown" when we know perfectly well it is blank.
+        """
+        if self.contract is None:
+            return
+        self._last_state = None          # force the write through
+        self._send(blank(), 0, RGB_IDLE)
+
     def status(self) -> dict[str, Any]:
-        frame = getattr(self.bridge, "frame", None)
+        # Mirror what we last sent, rather than reading it back from the MCU.
+        # The real Bridge exposes no frame attribute (only the off-board stub
+        # does), so relying on one meant the UI could never show the panel on
+        # actual hardware -- exactly where seeing it matters.
+        frame = self._last_state[0] if self._last_state else None
         return {
             "available": True,
             "hardware": self.hardware,
+            "firmware": self.contract.name if self.contract else None,
             "armed_norad": self.armed_norad,
             "observer": self.observer_id,
             "mode": self.mode,
@@ -275,10 +460,10 @@ class MatrixDriver:
 
     # -- bridge -------------------------------------------------------------
 
-    def _call(self, fn: str, arg: str = "") -> str | None:
+    def _call(self, fn: str, *args):
         try:
             with self._lock:
-                return self.bridge.call(fn, arg)
+                return self.bridge.call(fn, *args)
         except Exception as exc:  # noqa: BLE001 - transport errors are non-fatal
             self.error_count += 1
             self.last_error = f"{fn}: {exc}"
@@ -288,17 +473,19 @@ class MatrixDriver:
     def _send(self, grid: list[list[int]], brightness: int,
               rgb: tuple[int, int, int]) -> None:
         """Push a frame, skipping the Bridge entirely when nothing changed."""
+        if self.contract is None:
+            return
         bits = to_bits(grid)
         state = (bits, brightness, rgb)
         if state == self._last_state:
             return
         if self._last_state is None or state[0] != self._last_state[0]:
-            self._call("matrix_frame", bits)
+            self.contract.frame(self._call, bits)
             self.frames_sent += 1
         if self._last_state is None or state[1] != self._last_state[1]:
-            self._call("matrix_brightness", str(brightness))
+            self.contract.brightness(self._call, brightness)
         if self._last_state is None or state[2] != self._last_state[2]:
-            self._call("rgb_all", "%d,%d,%d" % rgb)
+            self.contract.rgb(self._call, rgb)
         self._last_state = state
 
     # -- main loop ----------------------------------------------------------
@@ -316,6 +503,19 @@ class MatrixDriver:
             self._stop.wait(max(0.0, period - elapsed))
 
     def _tick(self) -> None:
+        # Keep probing while detection was inconclusive. The MCU is flashed and
+        # reset when the app starts, so the first few probes routinely land
+        # before it is listening.
+        if self.contract is None and not self._detect_settled:
+            now = time.monotonic()
+            if now >= self._next_detect:
+                self._next_detect = now + 5.0
+                self.contract = self._detect_contract()
+                if self.contract is not None:
+                    log.info("MCU answered: firmware contract %s",
+                             self.contract.name)
+                    self._last_state = None
+
         norad = self.armed_norad
         if norad is None:
             self.mode = "idle"

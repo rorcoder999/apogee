@@ -19,8 +19,24 @@ from catalog import fetch, store
 
 log = logging.getLogger("apogee.refresh")
 
-_LAST_RUN_KEY = "last_refresh_utc"
+# Two separate stamps, because they answer different questions.
+#
+# `last_attempt` exists so a crash-looping process cannot turn into a retry
+# storm against upstream. `last_success` is what freshness is measured
+# against, and it is only written when a cycle completed with no errors.
+#
+# Collapsing these into one stamp is a real bug and was observed on the board:
+# a run that was rate-limited partway through recorded itself as the last
+# refresh, so after a restart the catalogue looked fresh, the short error
+# backoff was forgotten, and an incomplete catalogue sat there for the full
+# eight-hour interval.
+_LAST_RUN_KEY = "last_refresh_utc"          # last SUCCESSFUL, complete cycle
+_LAST_ATTEMPT_KEY = "last_refresh_attempt_utc"
 _LAST_RESULT_KEY = "last_refresh_result"
+
+# How soon to try again after a cycle that had errors. Short enough that a
+# transient upstream problem heals quickly, long enough not to hammer.
+RETRY_AFTER_ERROR_HOURS = 0.5
 
 
 def refresh_catalog(force: bool = False) -> dict[str, Any]:
@@ -71,18 +87,51 @@ def refresh_catalog(force: bool = False) -> dict[str, Any]:
         result["errors"].append(f"transmitters: {exc}")
 
     result["elapsed_s"] = round(time.monotonic() - started, 2)
-    result["ok"] = not result["errors"]
-    store.set_meta(_LAST_RUN_KEY, store.utcnow_iso())
+    # A cycle counts as successful only if nothing errored AND no group was
+    # skipped. A partial catalogue that calls itself complete is worse than an
+    # obviously stale one, because nothing will go back for the rest.
+    failed_groups = result.get("fetch", {}).get("failed_groups", [])
+    result["failed_groups"] = failed_groups
+    result["ok"] = not result["errors"] and not failed_groups
+
+    now = store.utcnow_iso()
+    store.set_meta(_LAST_ATTEMPT_KEY, now)
+    if result["ok"]:
+        store.set_meta(_LAST_RUN_KEY, now)
+    else:
+        log.warning("refresh incomplete (errors=%s, failed groups=%s); "
+                    "freshness stamp not advanced",
+                    result["errors"], failed_groups)
     import json
     store.set_meta(_LAST_RESULT_KEY, json.dumps(result)[:8000])
     return result
 
 
 def last_refresh() -> datetime | None:
+    """When the catalogue was last refreshed *completely*."""
     return store.parse_iso(store.get_meta(_LAST_RUN_KEY))
 
 
+def last_attempt() -> datetime | None:
+    return store.parse_iso(store.get_meta(_LAST_ATTEMPT_KEY))
+
+
 def needs_refresh() -> bool:
+    """
+    Is it time to refresh?
+
+    Freshness is measured from the last *complete* cycle, so an interrupted or
+    rate-limited run is retried soon rather than being mistaken for success.
+    The attempt stamp separately enforces a floor between tries, which is what
+    stops a restart loop from becoming a request storm.
+    """
+    attempted = last_attempt()
+    if attempted is not None:
+        since_attempt_h = (datetime.now(timezone.utc) - attempted
+                           ).total_seconds() / 3600.0
+        if since_attempt_h < RETRY_AFTER_ERROR_HOURS:
+            return False
+
     when = last_refresh()
     if when is None:
         return True
@@ -138,11 +187,23 @@ class RefreshScheduler:
                     sleep_h = backoff_h
                     log.warning("refresh had errors; retrying in %.2f h", sleep_h)
             else:
+                # Two reasons to be here: the catalogue is genuinely fresh, or
+                # a recent attempt failed and we are inside the retry floor.
+                # They need different sleeps, and the second case must NOT be
+                # reported as "fresh".
                 when = last_refresh()
-                assert when is not None
-                age_h = (datetime.now(timezone.utc) - when).total_seconds() / 3600.0
-                sleep_h = max(0.05, config.REFRESH_INTERVAL_HOURS - age_h)
-                log.info("catalogue fresh (%.1f h old); next check in %.1f h",
-                         age_h, sleep_h)
+                attempted = last_attempt()
+                now = datetime.now(timezone.utc)
+                if when is not None:
+                    age_h = (now - when).total_seconds() / 3600.0
+                    sleep_h = max(0.05, config.REFRESH_INTERVAL_HOURS - age_h)
+                    log.info("catalogue fresh (%.1f h old); next check in %.1f h",
+                             age_h, sleep_h)
+                else:
+                    since_h = ((now - attempted).total_seconds() / 3600.0
+                               if attempted else 0.0)
+                    sleep_h = max(0.05, RETRY_AFTER_ERROR_HOURS - since_h)
+                    log.warning("catalogue has never refreshed completely; "
+                                "retrying in %.2f h", sleep_h)
             # Wake early on stop so shutdown is not blocked for hours.
             self._stop.wait(sleep_h * 3600.0)

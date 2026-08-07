@@ -288,6 +288,72 @@ def test_refresh_reports_errors_without_wiping_the_catalogue(db, monkeypatch):
     assert store.catalog_stats(conn=db)["total"] == 1, "catalogue was wiped"
 
 
+def test_a_failed_refresh_does_not_claim_freshness(db, monkeypatch):
+    """
+    An incomplete cycle must not advance the freshness stamp.
+
+    Observed on the board: a run that CelesTrak rate-limited partway through
+    recorded itself as the last refresh. After a restart the catalogue looked
+    fresh, the short error backoff was forgotten, and a partial catalogue sat
+    there for the whole eight-hour interval with nothing going back for the
+    rest of it.
+    """
+    def partial(**kwargs):
+        return ([], {"groups": {}, "rejected": 0,
+                     "failed_groups": ["active", "starlink"],
+                     "total_unique": 0})
+
+    monkeypatch.setattr(fetch, "fetch_all_groups", partial)
+    monkeypatch.setattr(fetch, "fetch_satcat", lambda force=False: [])
+    monkeypatch.setattr(fetch, "fetch_transmitters", lambda force=False: [])
+
+    result = refresh.refresh_catalog()
+    assert result["ok"] is False
+    assert result["failed_groups"] == ["active", "starlink"]
+    assert refresh.last_refresh() is None, "a partial run claimed to be complete"
+    assert refresh.last_attempt() is not None, "the attempt must still be recorded"
+
+
+def test_attempt_stamp_throttles_restart_loops(db, monkeypatch):
+    """
+    A crash-looping process must not turn into a request storm.
+
+    Freshness comes from the last *successful* run, but the retry floor comes
+    from the last attempt -- otherwise a container restarting every ten
+    seconds would fetch every ten seconds.
+    """
+    monkeypatch.setattr(fetch, "fetch_all_groups",
+                        lambda **kw: ([], {"failed_groups": ["active"]}))
+    monkeypatch.setattr(fetch, "fetch_satcat", lambda force=False: [])
+    monkeypatch.setattr(fetch, "fetch_transmitters", lambda force=False: [])
+
+    refresh.refresh_catalog()
+    assert refresh.needs_refresh() is False, "retried immediately after a failure"
+
+    # Once the retry floor has passed, it must try again rather than waiting
+    # out the full eight-hour interval.
+    old = (datetime.now(timezone.utc)
+           - timedelta(hours=refresh.RETRY_AFTER_ERROR_HOURS + 0.1))
+    store.set_meta(refresh._LAST_ATTEMPT_KEY,
+                   old.strftime("%Y-%m-%dT%H:%M:%SZ"), conn=db)
+    assert refresh.needs_refresh() is True
+
+
+def test_successful_refresh_does_advance_freshness(db, monkeypatch):
+    monkeypatch.setattr(fetch, "fetch_all_groups", lambda **kw: (
+        [{"norad_id": 25544, "name": ISS_NAME, "tle_line1": ISS_L1,
+          "tle_line2": ISS_L2, "epoch_utc": "2026-08-06T01:17:37Z",
+          "category": "stations", "mean_motion": 15.49359774}],
+        {"failed_groups": [], "rejected": 0, "groups": {}, "total_unique": 1}))
+    monkeypatch.setattr(fetch, "fetch_satcat", lambda force=False: [])
+    monkeypatch.setattr(fetch, "fetch_transmitters", lambda force=False: [])
+
+    result = refresh.refresh_catalog()
+    assert result["ok"] is True
+    assert refresh.last_refresh() is not None
+    assert refresh.needs_refresh() is False
+
+
 def test_stale_catalogue_is_reported_as_stale(db, monkeypatch):
     """
     Being up and being healthy are different things.
@@ -303,6 +369,42 @@ def test_stale_catalogue_is_reported_as_stale(db, monkeypatch):
     age_h = (datetime.now(timezone.utc) - last).total_seconds() / 3600.0
     assert age_h > config.REFRESH_INTERVAL_HOURS * 3
     assert refresh.needs_refresh() is True
+
+
+def test_data_dir_prefers_the_persistent_app_mount(tmp_path):
+    """
+    Under App Lab the container is recreated on every stop/start, so $HOME is
+    ephemeral and only the host-backed /app bind mount survives. Defaulting to
+    $HOME there meant a restart silently discarded the whole catalogue and
+    re-downloaded ~10 MB from CelesTrak. Observed on hardware.
+    """
+    import config as cfg
+    mount = tmp_path / "app"
+    mount.mkdir()
+    assert cfg._default_data_dir(mount) == mount / "data"
+    # And it must leave no probe file behind.
+    assert list(mount.iterdir()) == []
+
+
+def test_data_dir_falls_back_to_home_without_the_mount(tmp_path):
+    """Off-board there is no /app, and the home directory is the right place."""
+    import config as cfg
+    got = cfg._default_data_dir(tmp_path / "does-not-exist")
+    assert got.name == ".apogee"
+
+
+def test_data_dir_falls_back_when_the_mount_is_read_only(tmp_path, monkeypatch):
+    """A present but unwritable /app must not become the data directory."""
+    import config as cfg
+    from pathlib import Path as P
+    mount = tmp_path / "app"
+    mount.mkdir()
+
+    def deny(self, *a, **kw):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(P, "touch", deny)
+    assert cfg._default_data_dir(mount).name == ".apogee"
 
 
 def test_cache_write_is_atomic(monkeypatch):

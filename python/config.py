@@ -42,9 +42,39 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 # --- Storage ---------------------------------------------------------------
-# Default outside the project tree so an App Lab redeploy cannot wipe the
-# catalogue. Overridable for tests, which point it at a tmpdir.
-DATA_DIR = _env_path("APOGEE_DATA_DIR", Path.home() / ".apogee")
+
+
+APP_LAB_MOUNT = Path("/app")
+
+
+def _default_data_dir(app_mount: Path | None = None) -> Path:
+    """
+    Where the catalogue and HTTP cache live.
+
+    Under Arduino App Lab the app runs in a container that is destroyed and
+    recreated on every stop/start, so anything under $HOME is ephemeral. The
+    app directory is bind-mounted read-write from the host at /app, and that
+    is the only writable path that survives.
+
+    Getting this wrong is not a small matter of losing a cache: every restart
+    would re-fetch ~30 CelesTrak groups plus a 6.7 MB SATCAT and a 3.5 MB
+    transmitter database. That is precisely the hammering the whole fetch
+    layer exists to prevent, and it would leave the board useless offline
+    after any restart. Observed on hardware before this was fixed.
+    """
+    mount = APP_LAB_MOUNT if app_mount is None else app_mount
+    if mount.is_dir():
+        try:
+            probe = mount / ".apogee-write-probe"
+            probe.touch()
+            probe.unlink()
+            return mount / "data"
+        except OSError:
+            pass
+    return Path.home() / ".apogee"
+
+
+DATA_DIR = _env_path("APOGEE_DATA_DIR", _default_data_dir())
 DB_PATH = DATA_DIR / "apogee.db"
 CACHE_DIR = DATA_DIR / "cache"
 

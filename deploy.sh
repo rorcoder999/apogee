@@ -37,7 +37,7 @@ install_deps() {
   python3 -m venv "$VENV" 2>/dev/null || die "python3-venv missing: apt install python3-venv"
   "$VENV/bin/pip" install --quiet --upgrade pip
   log "installing dependencies (numpy and sgp4 have aarch64 wheels, so this is quick)"
-  "$VENV/bin/pip" install --quiet -r "$HERE/python/requirements.txt"
+  "$VENV/bin/pip" install --quiet -r "$HERE/requirements-standalone.txt"
   mkdir -p "$DATA_DIR"
   log "data directory: $DATA_DIR"
 }
@@ -126,7 +126,7 @@ cmd_install() {
 cmd_update() {
   log "updating"
   git -C "$HERE" pull --ff-only || warn "git pull skipped"
-  "$VENV/bin/pip" install --quiet -r "$HERE/python/requirements.txt"
+  "$VENV/bin/pip" install --quiet -r "$HERE/requirements-standalone.txt"
   sudo systemctl restart "$SERVICE_NAME"
   log "restarted"
 }

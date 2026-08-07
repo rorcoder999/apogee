@@ -1,15 +1,13 @@
-# arduino-cli build profile for the Arduino UNO Q (STM32U585 / Zephyr core).
+# arduino-cli / App Lab build profile for the Arduino UNO Q.
 #
-# App Lab and `arduino-cli compile --profile default` both read this file.
-# It must use the `profiles:` structure below -- a bare top-level `libraries:`
-# list is NOT understood and will fail library resolution.
+# Minimal by design. This board resolves Arduino_LED_Matrix and
+# Arduino_RouterBridge (0.4.3) from the installed arduino:zephyr core, and
+# pinning explicit library or platform versions here causes a resolve failure
+# rather than a reproducible build. Verified against the profile the QCTL app
+# on this same board uses.
 profiles:
   default:
-    fqbn: arduino:zephyr:unoq
     platforms:
       - platform: arduino:zephyr
-    libraries:
-      - Arduino_LED_Matrix
-      - Arduino_RouterBridge
 
 default_profile: default

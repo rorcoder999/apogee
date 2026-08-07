@@ -1,0 +1,15 @@
+# Full dependency set for running APOGEE outside the Arduino App Lab
+# container -- a plain systemd service, a development laptop, or CI.
+#
+# Inside App Lab, use python/requirements.txt instead: the base image already
+# provides most of this, and re-resolving it at every app start is wasted time
+# and a needless network dependency.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27
+numpy>=1.26
+sgp4>=2.23
+
+# Test-only, but harmless to install.
+skyfield>=1.48
+pytest>=8.0
