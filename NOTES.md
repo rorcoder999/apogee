@@ -13,12 +13,12 @@ indicator.
 
 | | |
 |---|---|
-| Objects in catalogue | **13,130** (active payloads + rocket bodies, no debris) |
-| SATCAT metadata rows | 70,217 (of which 35,437 are decayed and excluded) |
+| Objects in catalogue | **16,232** (active payloads + rocket bodies, no debris) |
+| SATCAT metadata rows | 70,217 (of which 35,440 are decayed and excluded) |
 | SatNOGS transmitters | 5,002 |
-| TLE bundle to browser | **744 KB gzipped**, 2.5 MB raw |
-| Passes cached (24 h) | ~157,000 |
-| Tests | 111, all against reference values |
+| TLE bundle to browser | ~900 KB gzipped |
+| Passes cached (48 h) | ~180,000 |
+| Tests | 126, all against reference values |
 
 Debris is off by default (`APOGEE_INCLUDE_DEBRIS=1` turns it on, roughly
 tripling the object count). It is a lot of propagation for objects nobody
