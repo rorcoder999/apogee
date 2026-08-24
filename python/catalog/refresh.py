@@ -38,6 +38,20 @@ _LAST_RESULT_KEY = "last_refresh_result"
 # transient upstream problem heals quickly, long enough not to hammer.
 RETRY_AFTER_ERROR_HOURS = 0.5
 
+# Longest single `Event.wait()` the scheduler will issue.
+#
+# `wait()` converts its timeout to milliseconds for the underlying lock, and
+# Windows rejects anything past 2**31 ms -- about 24.8 days -- with
+# `OverflowError: timeout value is too large`. That is raised inside the
+# refresh thread, which then dies, and the catalogue never refreshes again with
+# nothing in the UI to say why. Any `APOGEE_REFRESH_HOURS` above ~595 triggers
+# it, which is a perfectly reasonable setting for a station that spends months
+# offline in a field.
+#
+# Waiting in bounded chunks fixes it and costs one no-op wake per hour. It also
+# bounds how long a shutdown can block behind a sleeping scheduler.
+MAX_SLEEP_SECONDS = 3600.0
+
 
 def refresh_catalog(force: bool = False) -> dict[str, Any]:
     """
@@ -206,4 +220,11 @@ class RefreshScheduler:
                     log.warning("catalogue has never refreshed completely; "
                                 "retrying in %.2f h", sleep_h)
             # Wake early on stop so shutdown is not blocked for hours.
-            self._stop.wait(sleep_h * 3600.0)
+            self._sleep(sleep_h * 3600.0)
+
+    def _sleep(self, seconds: float) -> None:
+        """Wait, in chunks no single platform will refuse. See MAX_SLEEP_SECONDS."""
+        remaining = max(0.0, float(seconds))
+        while remaining > 0.0 and not self._stop.is_set():
+            self._stop.wait(min(remaining, MAX_SLEEP_SECONDS))
+            remaining -= MAX_SLEEP_SECONDS

@@ -10,3 +10,46 @@ data/
 *.db-wal
 *.db-shm
 *.bsp
+# === added for GitHub upload ===
+# secrets / credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+keystore.properties
+local.properties
+# python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+*.egg-info/
+# node
+node_modules/
+dist/
+# gradle / android / platformio
+.gradle/
+.kotlin/
+.idea/
+build/
+.pio/
+# local data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+logs/
+*.log
+cache/
+.landrop-cache/
+landrop.config.json
+*.bak
+# os
+.DS_Store
+Thumbs.db

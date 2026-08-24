@@ -10,6 +10,7 @@
 
 import { Globe } from './globe.js';
 import { WorldMap, SkyDome, PassTimeline, PALETTE, RED_PALETTE } from './views2d.js';
+import { DebrisPanel } from './debris.js';
 
 const F_OK = 1, F_SUNLIT = 2, F_ABOVE = 4, F_DECAY = 8;
 const ROW_H = 26;
@@ -48,7 +49,9 @@ for (const id of ['clock', 'offset', 'nextAos', 'nextLabel', 'aboveCount', 'catC
   'timeline', 'globeOverlay', 'detailTitle', 'detailSub', 'detailBody',
   'passBody', 'passCount', 'passHours', 'passMinEl', 'passMaxMag',
   'btnRed', 'btnRotate', 'btnObserver', 'btnVisible', 'btnSelOnly',
-  'tabGlobe', 'tabMap', 'toast', 'csvLink', 'icsLink']) dom[id] = el(id);
+  'tabGlobe', 'tabMap', 'toast', 'csvLink', 'icsLink',
+  'btnDebris', 'debrisPanel', 'debrisBody', 'debrisSub', 'debrisClose',
+]) dom[id] = el(id);
 
 // ---------------------------------------------------------------- helpers
 
@@ -625,12 +628,33 @@ function renderDetail(d) {
       `<table style="width:100%"><tbody>${rows}</tbody></table>`));
   }
 
+  // --- debris classification and measured decay
+  const deb = d.debris;
+  if (deb) {
+    const dc = deb.decay || {};
+    parts.push(section('Decay', `
+      <dl class="kv">
+        <dt>Object class</dt><dd>${escapeHtml(deb.object_class)}</dd>
+        ${deb.event ? `<dt>Breakup</dt><dd>${escapeHtml(deb.event)}</dd>` : ''}
+        <dt>B*</dt><dd>${deb.bstar == null ? '—' : deb.bstar.toExponential(3)}</dd>
+        <dt>Mean motion rate</dt><dd>${dc.mean_motion_rate_rev_day2 == null ? '—'
+        : dc.mean_motion_rate_rev_day2.toExponential(2) + ' rev/d²'}</dd>
+        <dt>Est. reentry</dt><dd>${dc.days_to_reentry == null ? '—'
+        : dc.days_to_reentry.toFixed(0) + ' d'}
+          <span class="badge ${dc.verdict === 'imminent' || dc.verdict === 'weeks'
+        ? 'unreliable' : 'est'}">${escapeHtml(dc.verdict || '—')}</span></dd>
+      </dl>
+      <div class="note">${escapeHtml(dc.basis || 'No decay rate measured.')}</div>`));
+  }
+
   parts.push(`<div class="section">
+    <button id="btnScreen" style="width:100%;margin-bottom:6px">Screen for close approaches</button>
     <button id="btnTrack" style="width:100%">Arm LED matrix on this object</button>
     <div class="note">Points the 8×13 matrix at this satellite's azimuth and
       lights the RGB indicators through the pass.</div></div>`);
 
   dom.detailBody.innerHTML = parts.join('');
+  el('btnScreen')?.addEventListener('click', () => debrisPanel.show());
   el('btnTrack')?.addEventListener('click', async () => {
     try {
       const r = await fetch(`/api/track/${d.norad_id}?observer=${state.observer.id}`,
@@ -837,6 +861,28 @@ el('btnPng').addEventListener('click', () => {
 dom.btnRotate.addEventListener('click', () => {
   globe.autoRotate = !globe.autoRotate;
   dom.btnRotate.setAttribute('aria-pressed', String(globe.autoRotate));
+});
+
+// ---------------------------------------------------------------- debris
+
+const debrisPanel = new DebrisPanel({
+  panel: dom.debrisPanel,
+  body: dom.debrisBody,
+  subtitle: dom.debrisSub,
+  onSelect: (norad) => selectByNorad(norad),
+  getSelection: () => (state.selectionNorad == null ? null
+    : { norad: state.selectionNorad, name: selectionName() }),
+  toast,
+});
+
+dom.btnDebris.addEventListener('click', () => debrisPanel.show());
+dom.debrisClose.addEventListener('click', () => debrisPanel.hide());
+// Click the backdrop, not the sheet, to dismiss.
+dom.debrisPanel.addEventListener('click', (e) => {
+  if (e.target === dom.debrisPanel) debrisPanel.hide();
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && debrisPanel.open) debrisPanel.hide();
 });
 
 dom.tabGlobe.addEventListener('click', () => setView('globe'));

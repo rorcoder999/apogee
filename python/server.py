@@ -39,7 +39,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 import config
-from astro import doppler
+from astro import conjunction, doppler
 from astro.passes import Observer, current_look, orbit_geometry
 from astro.propagate import (
     gmst_from_jd,
@@ -48,6 +48,7 @@ from astro.propagate import (
     teme_to_itrf,
     to_datetime,
 )
+from catalog import debris as debris_mod
 from catalog import refresh as refresh_mod
 from catalog import store
 from catalog.satcat import classify_orbit
@@ -109,12 +110,19 @@ refresh_scheduler = refresh_mod.RefreshScheduler(
 _bundle_cache: dict[str, Any] = {"etag": None, "body": None, "built_at": None,
                                  "count": 0, "raw_bytes": 0}
 
+# Debris profiles are derived from the whole catalogue and are identical for
+# every client, so they are built once per catalogue version like the bundle.
+# Rebuilding them per request would put a full-catalogue pass over regexes and
+# Kepler solves inside an HTTP handler, which on the board is seconds.
+_debris_cache: dict[str, Any] = {"profiles": None, "built_at": None}
+
 # LED matrix driver, attached at startup if hardware support is enabled.
 matrix_driver: Any = None
 
 
 def _on_refresh_complete(result: dict[str, Any]) -> None:
     _invalidate_bundle()
+    _debris_cache["profiles"] = None
     hub.broadcast_threadsafe({"type": "catalog_refreshed", "result": {
         "ok": result.get("ok"), "errors": result.get("errors"),
         "upsert": result.get("upsert"),
@@ -329,6 +337,7 @@ def api_force_refresh():
     if refresh_mod.needs_refresh():
         result = refresh_mod.refresh_catalog()
         _invalidate_bundle()
+        _debris_cache["profiles"] = None
         return result
     last = refresh_mod.last_refresh()
     return {"ok": True, "skipped": True,
@@ -381,6 +390,10 @@ def api_satellite(norad_id: int, observer: str = "default"):
     data["tle_age_days"] = age
     data["accuracy"] = _accuracy_note(age)
     data["manoeuvre_suspected"] = bool(row["manoeuvre_at"])
+
+    # Debris classification and the measured decay rate. One row, so this is
+    # cheap enough to compute inline rather than reaching for the cache.
+    data["debris"] = debris_mod.profile(row)
 
     observer_row = store.get_observer(observer)
     live = None
@@ -642,6 +655,221 @@ def api_sky(observer: str = "default", min_el: float = 0.0):
     rows = [r for r in rows if r["el_deg"] >= min_el]
     return {"observer": observer, "utc": store.utcnow_iso(), "count": len(rows),
             "objects": rows}
+
+
+# --- debris ----------------------------------------------------------------
+
+
+def _debris_profiles() -> list[dict[str, Any]]:
+    """Per-object debris profiles for everything we hold current elements for."""
+    if _debris_cache["profiles"] is None:
+        rows = store.all_satellites()
+        _debris_cache["profiles"] = [debris_mod.profile(row) for row in rows]
+        _debris_cache["built_at"] = store.utcnow_iso()
+        log.info("debris profiles built for %d objects",
+                 len(_debris_cache["profiles"]))
+    return _debris_cache["profiles"]
+
+
+def _tracked_counts(profiles: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in profiles:
+        counts[item["object_class"]] = counts.get(item["object_class"], 0) + 1
+    return counts
+
+
+@app.get("/api/debris/summary")
+def api_debris_summary(shell_km: float | None = None):
+    """
+    The debris picture in one response: census, tracked population, events,
+    altitude shells, and the reentry watch.
+
+    `catalogued` and `tracked` answer different questions and are reported
+    separately on purpose. The census comes from SATCAT and covers every
+    object ever catalogued whether or not we fetch its elements; `tracked`
+    only counts what this station can actually propagate. With the debris
+    groups switched off the second number is near zero while the first is tens
+    of thousands, and a UI that showed only one of them would be lying.
+    """
+    profiles = _debris_profiles()
+    debris_only = [p for p in profiles if p["object_class"] == debris_mod.DEBRIS]
+    census = store.satcat_census()
+    counts = _tracked_counts(profiles)
+
+    return {
+        "generated_utc": store.utcnow_iso(),
+        "include_debris_groups": config.INCLUDE_DEBRIS,
+        "catalogued": census,
+        "tracked": {
+            "total": len(profiles),
+            "by_class": counts,
+            "debris": len(debris_only),
+            "profiles_built_at": _debris_cache["built_at"],
+        },
+        "coverage_note": (
+            "'catalogued' is every object in SATCAT, including the "
+            f"{census['debris']['decayed']:,} debris objects that have already "
+            "reentered. 'tracked' is what this station holds current elements "
+            "for and can propagate."
+            + ("" if config.INCLUDE_DEBRIS else
+               " Debris groups are not being fetched (APOGEE_INCLUDE_DEBRIS "
+               "is off), so the tracked debris count is only whatever debris "
+               "appears in the general groups.")),
+        "events": debris_mod.group_by_event(profiles),
+        "shells": debris_mod.shell_histogram(profiles, shell_km),
+        "debris_shells": debris_mod.shell_histogram(debris_only, shell_km),
+        "reentry_watch": _reentry_watch(profiles, limit=15),
+    }
+
+
+def _reentry_watch(profiles: list[dict[str, Any]], limit: int,
+                   max_perigee_km: float | None = None) -> list[dict[str, Any]]:
+    """
+    Objects on their way down, soonest first.
+
+    Ordered by the measured decay estimate where one exists and by perigee
+    otherwise, so an object with a firm measurement outranks one that merely
+    sits low.
+
+    Eccentric orbits are excluded, not merely ranked lower. Measured against
+    the live catalogue, an unfiltered perigee sort put Cluster II at the top
+    of the reentry watch -- a spacecraft whose element set implies a 21 km
+    perigee alongside a 131,000 km apogee. It passes through the atmosphere
+    for minutes per revolution and is not coming down; listing it as imminent
+    would discredit every other row in the table.
+    """
+    ceiling = float(max_perigee_km if max_perigee_km is not None
+                    else config.DEBRIS_REENTRY_PERIGEE_KM)
+    watch = [p for p in profiles
+             if p["perigee_km"] is not None and p["perigee_km"] <= ceiling
+             and p["eccentricity"] <= debris_mod.MAX_ECCENTRICITY_FOR_DECAY]
+
+    def rank(item: dict[str, Any]) -> tuple[int, float]:
+        days = item["decay"]["days_to_reentry"]
+        if days is None:
+            return (1, item["perigee_km"])
+        return (0, days)
+
+    watch.sort(key=rank)
+    return watch[:limit]
+
+
+@app.get("/api/debris/reentry")
+def api_debris_reentry(limit: int = 100, max_perigee_km: float | None = None):
+    profiles = _debris_profiles()
+    return {
+        "generated_utc": store.utcnow_iso(),
+        "max_perigee_km": (max_perigee_km if max_perigee_km is not None
+                           else config.DEBRIS_REENTRY_PERIGEE_KM),
+        "reentry_altitude_km": config.DEBRIS_REENTRY_ALTITUDE_KM,
+        "method_note": (
+            "Time to reentry is extrapolated linearly from the measured change "
+            "in mean motion between the current element set and the previous "
+            "one. Drag accelerates as the orbit drops, so these are upper "
+            "bounds, and no solar activity forecast is applied. Orbits with "
+            f"eccentricity above {debris_mod.MAX_ECCENTRICITY_FOR_DECAY} are "
+            "excluded: drag circularises them rather than lowering perigee, so "
+            "a low perigee on an ellipse says nothing about its lifetime."),
+        "objects": _reentry_watch(profiles, limit, max_perigee_km),
+    }
+
+
+@app.get("/api/debris/objects")
+def api_debris_objects(event: str | None = None,
+                       object_class: str | None = None,
+                       min_perigee_km: float | None = None,
+                       max_perigee_km: float | None = None,
+                       sort: str = "perigee", limit: int = 500):
+    """Tracked objects, filtered by breakup event, class or altitude band."""
+    if event and event not in debris_mod.EVENTS_BY_KEY:
+        raise HTTPException(404, f"unknown breakup event {event!r}")
+
+    rows = _debris_profiles()
+    if event:
+        rows = [r for r in rows if r["event"] == event]
+    if object_class:
+        rows = [r for r in rows if r["object_class"] == object_class]
+    if min_perigee_km is not None:
+        rows = [r for r in rows if (r["perigee_km"] or 0) >= min_perigee_km]
+    if max_perigee_km is not None:
+        rows = [r for r in rows if (r["perigee_km"] or 1e9) <= max_perigee_km]
+
+    keys = {
+        "perigee": lambda r: (r["perigee_km"] is None, r["perigee_km"] or 0.0),
+        "apogee": lambda r: (r["apogee_km"] is None, r["apogee_km"] or 0.0),
+        "name": lambda r: r["name"] or "",
+        "norad": lambda r: r["norad_id"],
+        "decay": lambda r: (r["decay"]["days_to_reentry"] is None,
+                            r["decay"]["days_to_reentry"] or 0.0),
+    }
+    if sort not in keys:
+        raise HTTPException(400, f"sort must be one of {sorted(keys)}")
+    rows = sorted(rows, key=keys[sort])
+
+    return {"count": len(rows), "sort": sort, "objects": rows[:limit],
+            "event": debris_mod.EVENTS_BY_KEY.get(event) if event else None}
+
+
+@app.get("/api/debris/conjunctions")
+def api_conjunctions(norad_id: int, hours: float | None = None,
+                     threshold_km: float | None = None,
+                     population: str = "all", limit: int = 50):
+    """
+    Close-approach screening for one object against the tracked population.
+
+    Read `accuracy_note` in the response before drawing any conclusion from a
+    small miss distance. This is geometry over TLEs, not conjunction
+    assessment, and the position error is comparable to the distances being
+    reported.
+    """
+    target = store.get_satellite(norad_id)
+    if target is None:
+        raise HTTPException(404, f"NORAD {norad_id} not in catalogue")
+    if population not in ("all", "debris"):
+        raise HTTPException(400, "population must be 'all' or 'debris'")
+
+    rows = store.all_satellites()
+    if population == "debris":
+        debris_ids = {p["norad_id"] for p in _debris_profiles()
+                      if p["object_class"] == debris_mod.DEBRIS}
+        rows = [r for r in rows if r["norad_id"] in debris_ids]
+
+    started = time.monotonic()
+    approaches, report = conjunction.screen(
+        target, rows, hours=hours, threshold_km=threshold_km, limit=limit)
+    report["elapsed_s"] = round(time.monotonic() - started, 2)
+    report["population"] = population
+    return {"target": {"norad_id": target["norad_id"], "name": target["name"],
+                       "epoch_utc": target["epoch_utc"],
+                       "tle_age_days": _tle_age_days(target["epoch_utc"])},
+            "report": report, "approaches": approaches}
+
+
+@app.get("/api/debris/export.csv")
+def api_debris_csv(event: str | None = None, limit: int = 5000):
+    """Tracked debris as CSV, for a spreadsheet or a plotting script."""
+    rows = _debris_profiles()
+    if event:
+        rows = [r for r in rows if r["event"] == event]
+    rows = [r for r in rows if r["object_class"] == debris_mod.DEBRIS]
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["norad_id", "name", "event", "country", "launch_date",
+                     "perigee_km", "apogee_km", "eccentricity", "rcs_m2",
+                     "bstar", "tle_epoch", "days_to_reentry", "decay_verdict",
+                     "decay_basis"])
+    for r in rows[:limit]:
+        writer.writerow([
+            r["norad_id"], r["name"], r["event"] or "", r["country"] or "",
+            r["launch_date"] or "", r["perigee_km"], r["apogee_km"],
+            r["eccentricity"], r["rcs_m2"], r["bstar"], r["epoch_utc"],
+            r["decay"]["days_to_reentry"], r["decay"]["verdict"],
+            r["decay"]["basis"] or "",
+        ])
+    return PlainTextResponse(
+        buf.getvalue(), media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="apogee-debris.csv"'})
 
 
 # --- hardware --------------------------------------------------------------

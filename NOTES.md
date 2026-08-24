@@ -18,11 +18,12 @@ indicator.
 | SatNOGS transmitters | 5,002 |
 | TLE bundle to browser | ~900 KB gzipped |
 | Passes cached (48 h) | ~180,000 |
-| Tests | 126, all against reference values |
+| Tests | 185, all against reference values |
 
-Debris is off by default (`APOGEE_INCLUDE_DEBRIS=1` turns it on, roughly
-tripling the object count). It is a lot of propagation for objects nobody
-watches.
+Debris *propagation* is off by default (`APOGEE_INCLUDE_DEBRIS=1` turns it on,
+roughly tripling the object count). It is a lot of propagation for objects
+nobody watches. The debris **tracker** works regardless — see below — because
+the population census comes from SATCAT, which we hold in full either way.
 
 ---
 
@@ -139,6 +140,97 @@ matters and is the one surfaced in the UI.
 
 ---
 
+## The debris tracker
+
+Opened from the **Debris…** button, served by `/api/debris/*`, implemented in
+`catalog/debris.py` and `astro/conjunction.py`.
+
+### Two populations that must never be added together
+
+| | Source | Live figure |
+|---|---|---|
+| **Catalogued** | SATCAT, every object ever assigned a number | 12,505 debris in orbit, 23,329 already reentered |
+| **Tracked** | The `satellites` table — what we hold current elements for | 13,130 objects, of which 2 are debris with the debris groups off |
+
+The census does not depend on which GP groups are being fetched, so it is
+right whether or not debris propagation is enabled. The tracked count is what
+this station can actually propagate. A UI showing only the second number would
+announce that low Earth orbit is clean; showing only the first would claim a
+coverage the board does not have. Both are displayed, with the gap explained.
+
+### Breakup events
+
+The four CelesTrak publishes as their own groups — Fengyun-1C (2007),
+Iridium 33 / Cosmos 2251 (2009), Cosmos 1408 (2021). Each carries its
+historical catalogued fragment count as *context* alongside the live count
+from our own catalogue; the two differ, because fragments decay and because a
+group we do not fetch contributes nothing. Events with zero tracked fragments
+are still listed, since an event silently missing from the table reads as "this
+never happened" rather than "that group is not being fetched". A test asserts
+every registry entry has a group that is actually in `DEBRIS_GROUPS`.
+
+### Decay estimates come from measurement, not a model
+
+Mean motion rises as an orbit decays, and the store already keeps the previous
+element set. With `a ∝ n^(-2/3)`, a measured `dn/dt` gives
+`da/dt = -(2/3)(a/n)(dn/dt)` with no atmosphere model at all. Extrapolating
+that to 120 km is the estimate. It is refused outright when the two element
+sets are less than a day apart (that measures fit noise), when mean motion is
+falling (that is a burn, not decay), and when eccentricity exceeds 0.1.
+
+The verdict is deliberately coarse — `imminent` / `weeks` / `months` / `years`
+/ `stable` / `unknown`. Drag accelerates as the orbit drops, so a linear
+extrapolation is systematically long; the figure is labelled an upper bound
+rather than being multiplied by a fudge factor.
+
+**On a freshly populated catalogue every row reads "no previous element set",
+and that is correct, not a bug.** `prev_mean_motion` is only written when a
+refresh brings a *changed* TLE for an object, so the rate becomes measurable
+from the second refresh onwards. Until then the watch list falls back to
+perigee and says so in the basis column.
+
+### Close-approach screening
+
+`/api/debris/conjunctions` screens one object against the tracked population.
+Shell-overlap filter (from stored mean elements, no propagation), coarse grid,
+runs below a gate, golden-section refinement. For the ISS against 13,130
+objects: 9,533 share its shell, 4,000 propagated at the candidate ceiling, 0.4 s
+on a laptop.
+
+**It is not conjunction assessment and the response says so.** TLEs carry no
+covariance and their own error is kilometres, so a 2 km miss here is
+indistinguishable from a hit. The note travels with the data, not just in the
+UI, and a test asserts it is present.
+
+### Three things the real catalogue taught this code
+
+All three passed unit tests and were only caught by running against the live
+13,130-object database. They are the reason the smoke test exists.
+
+1. **Screening the ISS returned 2,162 approaches with Poisk.** Poisk is docked
+   to the ISS, so their element sets are near identical and the separation
+   series is a flat zero — which makes *every* sample a local minimum. The
+   unit was wrong: an approach is a contiguous **run** below the gate, not a
+   sample. One run is one approach, and a pair that stays inside the threshold
+   for the whole window is now labelled `co_orbital` rather than counted. The
+   ISS now reports 9 approaches, 6 of them docked vehicles.
+
+2. **The reentry watch was topped by Cluster II.** Its element set implies a
+   21 km perigee next to a 131,000 km apogee. Drag acts almost entirely at
+   perigee, so it lowers *apogee* and circularises an ellipse rather than
+   dropping perigee — projecting perigee downwards is simply the wrong model
+   for an eccentric orbit. Eccentricity above 0.1 is now excluded from both
+   the estimate and the watch list.
+
+3. **SATCAT uses abbreviations.** `PAY`, `R/B`, `DEB`, `UNK` — not the long
+   forms the parser was written against. The census silently reported zero
+   payloads and zero rocket bodies. Normalised in SQL rather than at parse
+   time, so no re-fetch is needed. `UNK` and `TBA` now fall through to the
+   name rules and end at `unknown`, because "to be assigned" is not evidence
+   of a payload.
+
+---
+
 ## Upstream discipline
 
 CelesTrak serves this catalogue for free and asks clients not to poll. That is
@@ -196,6 +288,17 @@ loudly — which is why they are recorded here.
 5. **The bundle assumed circular orbits** when deriving a regime from mean
    motion, collapsing every Molniya and GTO object into LEO or MEO.
 
+6. **A long refresh interval killed the refresh thread.** `Event.wait()`
+   converts its timeout to milliseconds for the underlying lock, and Windows
+   refuses anything past `2**31` ms — about 24.8 days — with `OverflowError:
+   timeout value is too large`. Raised inside the scheduler thread, it killed
+   the thread outright: the catalogue would never refresh again, and the only
+   trace was a traceback on stdout that a background service throws away. Any
+   `APOGEE_REFRESH_HOURS` above ~595 reached it, which is a plausible setting
+   for a station that spends months offline. The wait is now issued in
+   one-hour chunks, which also bounds how long a shutdown blocks behind a
+   sleeping scheduler. Found by running the Windows build.
+
 ---
 
 ## Operations
@@ -225,6 +328,11 @@ but is not fine.
 | `APOGEE_PASS_HOURS` | 48 | Pass search window |
 | `APOGEE_DARK_SUN_EL` | −6 | Civil twilight; −12 for stricter darkness |
 | `APOGEE_MATRIX` | on | Set to 0 to run with no hardware |
+| `APOGEE_DEBRIS_SHELL_KM` | 50 | Altitude bin width for the shell histogram |
+| `APOGEE_REENTRY_PERIGEE_KM` | 300 | Perigee below which an object joins the reentry watch |
+| `APOGEE_CONJUNCTION_KM` | 10 | Default screening threshold |
+| `APOGEE_CONJUNCTION_HOURS` | 24 | Default screening window |
+| `APOGEE_CONJUNCTION_MAX` | 4000 | Candidate ceiling; raise it on a laptop, not on the board |
 
 ### Performance on this hardware
 
@@ -376,12 +484,13 @@ apogee/
 │   ├── server.py               FastAPI: bundle, passes, time sync, WS
 │   ├── jobs.py                 background pass computation
 │   ├── matrix.py               LED geometry + Bridge driver
-│   ├── catalog/                fetch, store, satcat, refresh
-│   ├── astro/                  propagate, passes, illumination, doppler
+│   ├── catalog/                fetch, store, satcat, debris, refresh
+│   ├── astro/                  propagate, passes, illumination, doppler,
+│   │                           conjunction
 │   └── static/                 index.html, app.js, worker.js, globe.js,
-│                               views2d.js, vendor/
+│                               views2d.js, debris.js, vendor/
 ├── sketch/                     sketch.ino, sketch.yaml
-└── tests/                      111 tests
+└── tests/                      185 tests
 ```
 
 JS libraries and the coastline data are **vendored**. The board may have no

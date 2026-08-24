@@ -245,6 +245,58 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .vis { color: var(--sunlit); }
 .novis { color: var(--muted); }
 
+/* --------------------------------------------------------------- debris */
+/* An overlay rather than another grid column: the debris view is something
+   you open, read and close, not something you watch while tracking. It must
+   not steal width from the sky dome on a phone. */
+
+#debrisPanel {
+  position: fixed; inset: 0; z-index: 40; display: flex;
+  background: rgba(0, 0, 0, 0.86);
+}
+#debrisPanel .sheet {
+  margin: auto; width: min(1120px, 95vw); max-height: 93vh; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 2px;
+}
+#debrisPanel .sheethead {
+  position: sticky; top: 0; z-index: 2; display: flex; align-items: center;
+  gap: 14px; padding: 10px 14px; background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+#debrisPanel h2 { font-size: 15px; letter-spacing: 0.22em; }
+.dgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+         gap: 10px; }
+.stat { border: 1px solid var(--line); padding: 8px 10px; background: var(--raised); }
+.stat .v { font-family: var(--mono); font-size: 19px; font-variant-numeric: tabular-nums; }
+.stat .k { font-size: 9px; text-transform: uppercase; letter-spacing: 0.12em;
+           color: var(--muted); }
+
+/* Altitude-shell histogram. Bars are drawn in the DOM rather than on a canvas
+   so they inherit the dark-adapted palette for free and stay readable when
+   the browser is zoomed. */
+.shells { display: grid; grid-template-columns: 62px 1fr 58px; gap: 2px 8px;
+          align-items: center; font-size: 10.5px; }
+.shells .alt, .shells .n { font-family: var(--mono);
+                           font-variant-numeric: tabular-nums; color: var(--muted); }
+.shells .n { text-align: right; }
+.bar { height: 11px; background: var(--line); position: relative; }
+.bar > span { position: absolute; inset: 0 auto 0 0; display: block; }
+.bar .deb { background: var(--decaying); }
+.bar .rb  { background: var(--leo); }
+.bar .pay { background: var(--meo); }
+.legend { display: flex; gap: 12px; font-size: 10px; color: var(--muted);
+          margin-top: 8px; }
+.legend i { display: inline-block; width: 9px; height: 9px; margin-right: 4px; }
+
+.warnbox {
+  border: 1px solid var(--decaying); border-left-width: 3px; padding: 8px 10px;
+  font-size: 11px; line-height: 1.5; color: var(--text);
+}
+.verdict.imminent { color: var(--decaying); }
+.verdict.weeks    { color: var(--leo); }
+.verdict.months   { color: var(--sunlit); }
+.verdict.years, .verdict.stable, .verdict.unknown { color: var(--muted); }
+
 #toast {
   position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
   background: var(--raised); border: 1px solid var(--line); padding: 7px 14px;
@@ -310,6 +362,7 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 
     <div class="spacer"></div>
     <div class="controls">
+      <button id="btnDebris" title="Debris population, breakup events, reentry watch and close-approach screening">Debris…</button>
       <button id="btnRed" aria-pressed="false" title="Deep red monochrome to preserve night vision">Dark-adapted</button>
       <button id="btnRotate" aria-pressed="false">Auto-rotate</button>
       <button id="btnObserver">Observer…</button>
@@ -421,6 +474,23 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
       </table>
     </div>
   </footer>
+</div>
+
+<!-- ---------------------------------------------------------- debris ---- -->
+<div id="debrisPanel" class="hidden" role="dialog" aria-modal="true"
+     aria-labelledby="debrisTitle">
+  <div class="sheet">
+    <div class="sheethead">
+      <h2 id="debrisTitle">DEBRIS</h2>
+      <span class="label" id="debrisSub">—</span>
+      <span class="spacer"></span>
+      <a class="facet" id="debrisCsv" href="/api/debris/export.csv" download>CSV</a>
+      <button id="debrisClose" title="Close (Esc)">Close</button>
+    </div>
+    <div id="debrisBody">
+      <div class="section"><div class="note">Loading debris population…</div></div>
+    </div>
+  </div>
 </div>
 
 <div id="toast" role="status" aria-live="polite"></div>

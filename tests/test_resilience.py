@@ -371,6 +371,41 @@ def test_stale_catalogue_is_reported_as_stale(db, monkeypatch):
     assert refresh.needs_refresh() is True
 
 
+def test_a_long_refresh_interval_does_not_kill_the_scheduler():
+    """
+    `Event.wait()` refuses a timeout past 2**31 ms on Windows.
+
+    It converts the timeout to milliseconds for the underlying lock, and
+    Windows raises `OverflowError: timeout value is too large` beyond about
+    24.8 days. Raised inside the refresh thread, that kills the thread: the
+    catalogue then never refreshes again and nothing in the UI says why.
+    Any APOGEE_REFRESH_HOURS above ~595 reached it, which is a reasonable
+    setting for a station that spends months offline.
+
+    Found by running the Windows build with a deliberately huge interval.
+    """
+    scheduler = refresh.RefreshScheduler()
+    waits: list[float] = []
+
+    class RecordingStop:
+        def is_set(self) -> bool:
+            # Stop after the first chunk; this test is about the chunk size,
+            # not about waiting out a year.
+            return len(waits) >= 1
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            return False
+
+    scheduler._stop = RecordingStop()          # type: ignore[assignment]
+    scheduler._sleep(365 * 24 * 3600.0)        # a full year
+
+    assert waits, "the scheduler did not wait at all"
+    assert all(w <= refresh.MAX_SLEEP_SECONDS for w in waits)
+    # 2**31 milliseconds is the hard ceiling the chunk size exists to stay under.
+    assert all(w * 1000.0 < 2 ** 31 for w in waits)
+
+
 def test_data_dir_prefers_the_persistent_app_mount(tmp_path):
     """
     Under App Lab the container is recreated on every stop/start, so $HOME is

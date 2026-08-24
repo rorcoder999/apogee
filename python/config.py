@@ -165,6 +165,41 @@ DEBRIS_GROUPS: tuple[tuple[str, str], ...] = (
     ("cosmos-2251-debris", "debris"),
 )
 
+# --- Debris tracker --------------------------------------------------------
+# The debris subsystem answers two different questions and must not conflate
+# them: how much debris *exists* (SATCAT census, covers everything ever
+# catalogued) and how much we can actually *propagate* (objects we hold
+# elements for). See catalog/debris.py.
+
+# Altitude bin width for the debris shell histogram, km. 50 km is fine enough
+# to resolve the Fengyun-1C and Iridium/Cosmos shells as separate features
+# without turning the chart into noise.
+DEBRIS_SHELL_KM = _env_float("APOGEE_DEBRIS_SHELL_KM", 50.0)
+DEBRIS_SHELL_MAX_KM = _env_float("APOGEE_DEBRIS_SHELL_MAX_KM", 2000.0)
+
+# Objects with a perigee under this are in the part of the atmosphere where
+# drag dominates and reentry is months away at most.
+DEBRIS_REENTRY_PERIGEE_KM = _env_float("APOGEE_REENTRY_PERIGEE_KM", 300.0)
+# Altitude at which an orbit is treated as having reentered, for the
+# time-to-reentry estimate. Below ~120 km the remaining lifetime is hours and
+# the two-body-plus-drag approximation stops meaning anything.
+DEBRIS_REENTRY_ALTITUDE_KM = _env_float("APOGEE_REENTRY_ALT_KM", 120.0)
+
+# --- Conjunction screening -------------------------------------------------
+# This is a geometric close-approach search over TLEs. It is NOT a collision
+# probability and is not a substitute for an operator's CDM; the honesty note
+# travels with every response.
+CONJUNCTION_THRESHOLD_KM = _env_float("APOGEE_CONJUNCTION_KM", 10.0)
+CONJUNCTION_HOURS = _env_float("APOGEE_CONJUNCTION_HOURS", 24.0)
+CONJUNCTION_COARSE_STEP_S = _env_float("APOGEE_CONJUNCTION_STEP", 60.0)
+# Ceiling on how many shell-overlapping objects get propagated. A LEO target
+# in a crowded shell can overlap tens of thousands of objects, and the board
+# has to stay responsive.
+CONJUNCTION_MAX_CANDIDATES = _env_int("APOGEE_CONJUNCTION_MAX", 4000)
+# Candidates propagated per batch. Memory is batch x samples x 3 x 8 bytes,
+# so 250 x 1441 x 24 = 8.6 MB -- comfortable on a 2 GB board.
+CONJUNCTION_BATCH = _env_int("APOGEE_CONJUNCTION_BATCH", 250)
+
 # --- Observer --------------------------------------------------------------
 # Sensible default so a fresh install shows something real immediately.
 DEFAULT_OBSERVER = {

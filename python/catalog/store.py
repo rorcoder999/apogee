@@ -425,6 +425,71 @@ def catalog_stats(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     }
 
 
+def satcat_census(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    """
+    Population census straight from SATCAT, split by type and by fate.
+
+    This is the only honest source for "how much debris exists": SATCAT has a
+    row for every object ever catalogued, including the ones that have
+    reentered, and it does not depend on which GP groups we happen to fetch.
+    The `satellites` table answers a different question -- what we can
+    actually propagate -- and the two must never be added together.
+    """
+    c = conn or connect()
+    alive = "(decay_date IS NULL OR decay_date = '')"
+
+    # SATCAT publishes abbreviations -- PAY, R/B, DEB, UNK -- while older
+    # exports use the long forms. Normalising in SQL means the API speaks one
+    # vocabulary without a re-fetch being needed to reshape stored rows.
+    canonical = """CASE UPPER(TRIM(COALESCE(object_type, '')))
+                     WHEN 'PAY' THEN 'PAYLOAD'
+                     WHEN 'R/B' THEN 'ROCKET BODY'
+                     WHEN 'DEB' THEN 'DEBRIS'
+                     WHEN ''    THEN 'UNKNOWN'
+                     WHEN 'UNK' THEN 'UNKNOWN'
+                     ELSE UPPER(TRIM(object_type)) END"""
+
+    by_type = {}
+    for row in c.execute(
+        f"""SELECT {canonical} AS t,
+                   SUM(CASE WHEN {alive} THEN 1 ELSE 0 END) AS in_orbit,
+                   SUM(CASE WHEN {alive} THEN 0 ELSE 1 END) AS decayed,
+                   COUNT(*) AS total
+            FROM satcat GROUP BY t ORDER BY total DESC"""
+    ):
+        by_type[row["t"]] = {"in_orbit": row["in_orbit"] or 0,
+                             "decayed": row["decayed"] or 0,
+                             "total": row["total"] or 0}
+
+    debris_types = ("DEB", "DEBRIS")
+    placeholders = ",".join("?" * len(debris_types))
+    by_country = [
+        {"country": r["country"] or "unknown", "count": r["n"]}
+        for r in c.execute(
+            f"""SELECT country, COUNT(*) AS n FROM satcat
+                WHERE UPPER(TRIM(object_type)) IN ({placeholders}) AND {alive}
+                GROUP BY country ORDER BY n DESC LIMIT 12""",
+            debris_types)
+    ]
+    by_orbit = {
+        r["orbit_class"] or "unknown": r["n"]
+        for r in c.execute(
+            f"""SELECT orbit_class, COUNT(*) AS n FROM satcat
+                WHERE UPPER(TRIM(object_type)) IN ({placeholders}) AND {alive}
+                GROUP BY orbit_class ORDER BY n DESC""",
+            debris_types)
+    }
+
+    debris = by_type.get("DEBRIS") or {"in_orbit": 0, "decayed": 0, "total": 0}
+    return {
+        "rows": sum(v["total"] for v in by_type.values()),
+        "by_type": by_type,
+        "debris": debris,
+        "debris_by_country": by_country,
+        "debris_by_orbit_class": by_orbit,
+    }
+
+
 # --- satcat ----------------------------------------------------------------
 
 
