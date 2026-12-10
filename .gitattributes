@@ -1,0 +1,26 @@
+# Normalise line endings: LF in the repository, native in the working tree.
+* text=auto eol=lf
+
+# Never touch these.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.webp binary
+*.gif  binary
+*.ico  binary
+*.pdf  binary
+*.zip  binary
+*.tar  binary
+*.tgz  binary
+*.gz   binary
+*.apk  binary
+*.jar  binary
+*.woff binary
+*.woff2 binary
+*.ttf  binary
+*.otf  binary
+*.bin  binary
+*.elf  binary
+*.hex  binary
+*.step binary
+*.stl  binary
